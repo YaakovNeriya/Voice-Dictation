@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="he">
+<head>
+    <meta charset="UTF-8">
+    <title>הכתבה קולית</title>
+    <style>
+        body {
+            background-color: #1e1e1e;
+            color: #ffffff;
+            font-family: Arial, sans-serif;
+            margin: 0;
+            padding: 20px;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            height: 100vh;
+            box-sizing: border-box;
+            overflow: hidden;
+            direction: rtl;
+            cursor: pointer;
+        }
+        #text-container {
+            font-size: 24px;
+            line-height: 1.5;
+            white-space: pre-wrap;
+            word-wrap: break-word;
+        }
+        .final {
+            color: #ffffff;
+        }
+        .interim {
+            color: #aaaaaa;
+        }
+        #status-bar {
+            position: absolute;
+            bottom: 5px;
+            left: 20px;
+            right: 20px;
+            font-size: 12px;
+            color: #666;
+            text-align: center;
+        }
+    </style>
+</head>
+<body onclick="finishAndClose()">
+    <div id="text-container">
+        <span id="final-text" class="final"></span><span id="interim-text" class="interim"></span>
+    </div>
+    <div id="status-bar">...מקשיב (לחץ כאן או על אנטר כדי לסגור ולהדביק)</div>
+
+    <script src="config.js"></script>
+    <script>
+        // ==========================================
+        // Voice Command Configuration is now in config.js!
+        // ==========================================
+        const COMMANDS = window.DICTATION_CONFIG.COMMANDS;
+        // ==========================================
+
+        const finalTextSpan = document.getElementById('final-text');
+        const interimTextSpan = document.getElementById('interim-text');
+
+        let recognition = new webkitSpeechRecognition();
+        recognition.lang = 'he-IL';
+        recognition.continuous = true;
+        recognition.interimResults = true;
+
+        let finalTranscript = '';
+        let currentInterimTranscript = '';
+        let rawFinalTranscript = '';
+        let currentRawInterimTranscript = '';
+        
+        let silenceTimer = null; // 3 seconds: stop and restart to force finalize
+        let closeTimer = null;   // 5 seconds: finalize, send to server, and close
+        let isManuallyStopped = false;
+        let isFirstStart = true;
+        let isForcingFinalize = false;
+
+        function resetSilenceTimer() {
+            if (silenceTimer) clearTimeout(silenceTimer);
+            silenceTimer = setTimeout(() => {
+                isForcingFinalize = true;
+                try { recognition.stop(); } catch(e) {}
+            }, window.DICTATION_CONFIG.silenceTimerMs);
+        }
+
+        function resetCloseTimer() {
+            if (isForcingFinalize) return;
+            if (closeTimer) clearTimeout(closeTimer);
+            closeTimer = setTimeout(() => {
+                finishAndClose(false);
+            }, window.DICTATION_CONFIG.closeTimerMs);
+        }
+
+        function clearTimers() {
+            if (silenceTimer) clearTimeout(silenceTimer);
+            if (closeTimer) clearTimeout(closeTimer);
+        }
+
+        function finishAndClose(pressEnter = false) {
+            if (isManuallyStopped) return; // Prevent double firing
+            isManuallyStopped = true;
+            clearTimers();
+            
+            try { recognition.stop(); } catch(e) {}
+            
+            let textToCopy = (finalTranscript + currentInterimTranscript)
+                            .replace(/<br>/g, '\n')
+                            .replace(/&nbsp;/g, ' ')
+                            .trim();
+                            
+            if (window.DICTATION_CONFIG.debugMode == 1) {
+                let rawText = (rawFinalTranscript + currentRawInterimTranscript)
+                              .replace(/<br>/g, '\n')
+                              .replace(/&nbsp;/g, ' ')
+                              .trim();
+                textToCopy = `[RAW]: ${rawText}\n\n[PROCESSED]: ${textToCopy}`;
+            }
+                            
+            // הוספת רווח בסוף הטקסט כדי שאפשר יהיה להמשיך להקליד ברצף
+            if (!pressEnter && textToCopy.length > 0) {
+                textToCopy += ' ';
+            }
+            
+            // Send text to local server via POST
+            let endpoint = pressEnter ? '/close?enter=1' : '/close';
+            fetch(endpoint, {
+                method: 'POST',
+                body: textToCopy
+            }).catch(e => {
+                console.error('Failed to send text to server:', e);
+            }).finally(() => {
+                window.close();
+            });
+        }
+
+        function processCommands(text, isFinal) {
+            let action = null;
+            let processed = text;
+            let forceFinalize = false;
+
+            // Immediate exit commands (can trigger on interim to be fast)
+            for (const cmd of COMMANDS.CLOSE_NO_SAVE) {
+                if (processed.includes(cmd)) {
+                    action = 'CLOSE_NO_SAVE';
+                    processed = processed.replace(cmd, '');
+                }
+            }
+            
+            for (const cmd of COMMANDS.CLOSE_AND_SAVE) {
+                if (processed.includes(cmd)) {
+                    action = 'CLOSE_AND_SAVE';
+                    processed = processed.replace(cmd, '');
+                }
+            }
+            
+            for (const cmd of COMMANDS.CLOSE_AND_SAVE_ENTER) {
+                if (processed.includes(cmd)) {
+                    action = 'CLOSE_AND_SAVE_ENTER';
+                    processed = processed.replace(cmd, '');
+                }
+            }
+
+            // State-modifying commands (only trigger on final to prevent double-firing)
+            if (isFinal) {
+                for (const cmd of COMMANDS.DELETE_ALL) {
+                    if (processed.includes(cmd)) {
+                        action = 'DELETE_ALL';
+                        let idx = processed.indexOf(cmd);
+                        processed = processed.substring(idx + cmd.length);
+                    }
+                }
+
+                for (const cmd of COMMANDS.DELETE_WORD) {
+                    if (processed.includes(cmd)) {
+                        action = 'DELETE_WORD';
+                        processed = processed.replace(cmd, '');
+                    }
+                }
+            } else {
+                // If it's interim, hide the command text so it doesn't flicker on screen
+                // AND force finalization so the command executes instantly
+                for (const cmd of COMMANDS.DELETE_ALL) {
+                    if (processed.includes(cmd)) {
+                        let idx = processed.indexOf(cmd);
+                        processed = processed.substring(idx + cmd.length);
+                        forceFinalize = true;
+                    }
+                }
+                for (const cmd of COMMANDS.DELETE_WORD) {
+                    if (processed.includes(cmd)) {
+                        processed = processed.replace(cmd, '');
+                        forceFinalize = true;
+                    }
+                }
+            }
+
+            // Punctuation (Idempotent text replacement)
+            for (const item of COMMANDS.PUNCTUATION) {
+                for (const word of item.words) {
+                    let regex = new RegExp(" ?" + word + " ?", "g");
+                    if (processed.match(regex)) {
+                        if (!isFinal) forceFinalize = true;
+                        if (item.symbol === "\n") {
+                            processed = processed.replace(regex, item.symbol);
+                        } else {
+                            processed = processed.replace(regex, item.symbol + " ");
+                        }
+                    }
+                }
+            }
+
+            return { text: processed, action: action, forceFinalize: forceFinalize };
+        }
+
+        recognition.onresult = (event) => {
+            resetSilenceTimer();
+            resetCloseTimer();
+            
+            let newFinal = '';
+            let newInterim = '';
+            let newRawFinal = '';
+            let newRawInterim = '';
+
+            for (let i = event.resultIndex; i < event.results.length; ++i) {
+                let transcript = event.results[i][0].transcript;
+                let isFinal = event.results[i].isFinal;
+                
+                if (isFinal) {
+                    newRawFinal += transcript;
+                } else {
+                    newRawInterim += transcript;
+                }
+                
+                let result = processCommands(transcript, isFinal);
+                
+                if (result.action === 'CLOSE_NO_SAVE') {
+                    isManuallyStopped = true;
+                    clearTimers();
+                    try { recognition.stop(); } catch(e) {}
+                    fetch('/close').finally(() => window.close());
+                    return;
+                }
+                
+                if (result.action === 'CLOSE_AND_SAVE_ENTER') {
+                    if (isFinal) { newFinal += result.text; } else { newInterim += result.text; }
+                    finalTranscript += newFinal;
+                    currentInterimTranscript = newInterim;
+                    finishAndClose(true);
+                    return;
+                }
+                
+                if (result.action === 'CLOSE_AND_SAVE') {
+                    if (isFinal) { newFinal += result.text; } else { newInterim += result.text; }
+                    finalTranscript += newFinal;
+                    currentInterimTranscript = newInterim;
+                    finishAndClose(false);
+                    return;
+                }
+
+                if (result.action === 'DELETE_ALL') {
+                    finalTranscript = '';
+                    newFinal = result.text;
+                    newInterim = '';
+                    continue;
+                }
+
+                if (result.action === 'DELETE_WORD') {
+                    let combined = (finalTranscript + newFinal + result.text).trim().split(' ');
+                    combined.pop();
+                    finalTranscript = combined.join(' ') + ' ';
+                    if (finalTranscript === ' ') finalTranscript = '';
+                    newFinal = '';
+                    newInterim = '';
+                    continue;
+                }
+
+                if (isFinal) {
+                    newFinal += result.text;
+                } else {
+                    newInterim += result.text;
+                }
+                
+                if (result.forceFinalize) {
+                    try { recognition.stop(); } catch(e) {}
+                }
+            }
+            
+            finalTranscript += newFinal;
+            currentInterimTranscript = newInterim;
+            rawFinalTranscript += newRawFinal;
+            currentRawInterimTranscript = newRawInterim;
+            
+            // Clean up multiple spaces
+            finalTranscript = finalTranscript.replace(/ +/g, ' ');
+            currentInterimTranscript = currentInterimTranscript.replace(/ +/g, ' ');
+
+            finalTextSpan.innerHTML = finalTranscript.replace(/\n/g, '<br>');
+            interimTextSpan.innerHTML = currentInterimTranscript.replace(/\n/g, '<br>');
+        };
+
+        recognition.onend = () => {
+            if (!isManuallyStopped) {
+                try { recognition.start(); } catch(e) {}
+            }
+        };
+
+        recognition.onstart = () => {
+            isForcingFinalize = false;
+            if (isFirstStart) {
+                resetSilenceTimer();
+                resetCloseTimer();
+                isFirstStart = false;
+            }
+        };
+
+        recognition.onerror = (event) => {
+            console.error('Speech recognition error: ', event.error);
+        };
+
+        document.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter') {
+                finishAndClose();
+            } else if (event.key === 'Escape') {
+                isManuallyStopped = true;
+                clearTimers();
+                try { recognition.stop(); } catch(e) {}
+                fetch('/close').finally(() => window.close());
+            }
+        });
+
+        // Poll for force close signal from the second instance of the Bash script
+        setInterval(() => {
+            if (isManuallyStopped) return;
+            fetch('/status')
+                .then(r => r.text())
+                .then(text => {
+                    if (text === 'CLOSE_NOW') {
+                        finishAndClose();
+                    }
+                })
+                .catch(e => {});
+        }, 300);
+
+        // Start recognition initially
+        try { recognition.start(); } catch(e) {}
+    </script>
+</body>
+</html>
